@@ -1,10 +1,15 @@
 # app.py
-from flask import Flask, render_template_string
+import os
+from flask import Flask, render_template_string, request, send_from_directory, jsonify
 from flask_socketio import SocketIO, emit
 
 app = Flask(__name__)
-# 이미지 용량을 고려해 10MB 허용
 socketio = SocketIO(app, cors_allowed_origins="*", max_http_buffer_size=10000000)
+
+# 파일이 저장될 폴더 설정
+UPLOAD_FOLDER = 'uploads'
+if not os.path.exists(UPLOAD_FOLDER):
+    os.makedirs(UPLOAD_FOLDER)
 
 html = """
 <!DOCTYPE html>
@@ -12,55 +17,70 @@ html = """
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>실시간 클립보드 ⚡</title>
+    <title>ClipSync ⚡</title>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
     <style>
         body { padding: 20px; font-family: sans-serif; background-color: #f9f9f9; }
         .container { max-width: 1000px; margin: 0 auto; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        h2, h3 { color: #333; }
         textarea { width: 100%; box-sizing: border-box; font-size: 16px; padding: 15px; border-radius: 8px; border: 1px solid #ccc; margin-bottom: 20px; }
         
         /* 갤러리 스타일 */
-        #gallery { display: flex; flex-wrap: wrap; gap: 15px; padding: 20px; border: 2px dashed #ccc; border-radius: 8px; min-height: 100px; background: #fafafa; }
-        .empty-text { width: 100%; text-align: center; color: #888; font-weight: bold; margin-top: 30px; }
-        
-        /* 개별 이미지 카드 스타일 */
-        .image-card { position: relative; width: 200px; border: 1px solid #ddd; border-radius: 8px; padding: 8px; background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,0.05); }
+        #gallery { display: flex; flex-wrap: wrap; gap: 15px; padding: 20px; border: 2px dashed #ccc; border-radius: 8px; background: #fafafa; margin-bottom: 20px;}
+        .image-card { position: relative; width: 200px; border: 1px solid #ddd; border-radius: 8px; padding: 8px; background: #fff; }
         .image-card img { width: 100%; height: auto; border-radius: 4px; display: block; }
         
-        /* 삭제 버튼 스타일 */
-        .delete-btn { position: absolute; top: 12px; right: 12px; background: rgba(255, 0, 0, 0.7); color: white; border: none; border-radius: 4px; padding: 5px 8px; cursor: pointer; font-size: 12px; font-weight: bold; transition: 0.2s; }
+        /* 파일 리스트 스타일 */
+        #fileSection { padding: 20px; border: 2px dashed #4CAF50; border-radius: 8px; background: #f1f8e9; }
+        .file-item { display: flex; justify-content: space-between; align-items: center; padding: 10px; background: white; border: 1px solid #ddd; border-radius: 6px; margin-top: 10px; }
+        .file-item a { text-decoration: none; color: #1976D2; font-weight: bold; }
+        .file-item a:hover { text-decoration: underline; }
+        
+        button { cursor: pointer; border: none; border-radius: 4px; padding: 5px 10px; font-weight: bold; }
+        .delete-btn { background: rgba(255, 0, 0, 0.7); color: white; }
         .delete-btn:hover { background: rgba(255, 0, 0, 1); }
+        .upload-btn { background: #4CAF50; color: white; padding: 10px 15px; font-size: 14px; margin-left: 10px; }
     </style>
 </head>
 <body>
     <div class="container">
-        <h2>실시간 클립보드 ⚡</h2>
-        <p>텍스트를 입력하거나, <b>이미지를 캡처 후 붙여넣기(Ctrl+V / Cmd+V) 해보세요!</b> 여러 장 추가 및 삭제가 가능합니다.</p>
+        <h2>ClipSync ⚡</h2>
+        <p>텍스트를 입력하거나, 이미지를 복사+붙여넣기(Ctrl+V) 하세요.</p>
         
         <textarea id="textBox" rows="8"></textarea>
         
-        <h3>🖼️ 이미지 갤러리</h3>
-        <div id="gallery">
+        <h3>🖼️ 복사된 이미지</h3>
+        <div id="gallery"></div>
+
+        <div id="fileSection">
+            <h3>📁 파일 공유</h3>
+            <div style="display: flex; align-items: center;">
+                <input type="file" id="fileInput" style="font-size: 16px;">
+                <button class="upload-btn" onclick="uploadFile()">업로드</button>
             </div>
+            <div id="fileList"></div>
+        </div>
     </div>
 
     <script>
         const socket = io();
         const textBox = document.getElementById('textBox');
         const gallery = document.getElementById('gallery');
+        const fileList = document.getElementById('fileList');
 
-        // 1. 처음 접속 시 서버에 현재 데이터(텍스트, 이미지 목록)를 요청함
+        // 접속 시 초기 데이터 요청
         socket.on('connect', function() {
             socket.emit('request_sync');
         });
 
-        // 2. 서버로부터 최신 데이터를 받아 화면 업데이트
+        // 서버에서 데이터(텍스트, 이미지, 파일) 받아오기
         socket.on('sync_data', function(data) {
             textBox.value = data.text;
             renderImages(data.images);
+            renderFiles(data.files);
         });
 
-        // 텍스트 실시간 동기화
+        // --- 텍스트 통신 ---
         textBox.addEventListener('input', function() {
             socket.emit('text_change', { 'text': textBox.value });
         });
@@ -68,76 +88,132 @@ html = """
             textBox.value = data.text;
         });
 
-        // 3. 브라우저 창에서 붙여넣기 이벤트 감지
+        // --- 이미지 통신 (기존과 동일) ---
         document.addEventListener('paste', function(e) {
             const items = e.clipboardData.items;
             for (let i = 0; i < items.length; i++) {
                 if (items[i].type.indexOf('image') !== -1) {
                     const blob = items[i].getAsFile();
                     const reader = new FileReader();
-                    
                     reader.onload = function(event) {
-                        // 서버로 새 이미지 추가 요청
                         socket.emit('add_image', { 'image': event.target.result });
                     };
                     reader.readAsDataURL(blob);
                 }
             }
         });
+        socket.on('sync_images', function(data) { renderImages(data.images); });
 
-        // 서버에서 이미지 목록이 갱신되었다고 알려주면 갤러리 다시 그리기
-        socket.on('sync_images', function(data) {
-            renderImages(data.images);
-        });
-
-        // 화면에 이미지 리스트를 그려주는 함수
         function renderImages(images) {
-            gallery.innerHTML = ''; // 갤러리 안을 일단 다 지움
-            
-            if (images.length === 0) {
-                gallery.innerHTML = '<div class="empty-text">여기에 이미지가 추가됩니다 (복사+붙여넣기)</div>';
-                return;
-            }
-
+            gallery.innerHTML = ''; 
+            if (images.length === 0) { gallery.innerHTML = '<div style="color: #888; width: 100%; text-align:center;">이미지 없음</div>'; return; }
             images.forEach(function(src, index) {
                 const wrapper = document.createElement('div');
                 wrapper.className = 'image-card';
-                
-                const img = document.createElement('img');
-                img.src = src;
-
-                const delBtn = document.createElement('button');
-                delBtn.innerText = '❌ 삭제';
-                delBtn.className = 'delete-btn';
-                
-                // 삭제 버튼 클릭 이벤트
-                delBtn.onclick = function() {
-                    socket.emit('delete_image', { 'index': index });
-                };
-
-                wrapper.appendChild(img);
-                wrapper.appendChild(delBtn);
+                wrapper.innerHTML = `<img src="${src}"><button class="delete-btn" style="position:absolute; top:5px; right:5px;" onclick="socket.emit('delete_image', { 'index': ${index} })">❌</button>`;
                 gallery.appendChild(wrapper);
             });
+        }
+
+        // --- 파일 업로드/다운로드 통신 ---
+        function uploadFile() {
+            const fileInput = document.getElementById('fileInput');
+            const file = fileInput.files[0];
+            if (!file) { alert("파일을 선택해주세요!"); return; }
+
+            const formData = new FormData();
+            formData.append('file', file);
+
+            // 일반적인 HTTP 방식으로 파일 전송
+            fetch('/upload', { method: 'POST', body: formData })
+                .then(response => response.json())
+                .then(data => {
+                    if(data.success) { fileInput.value = ''; }
+                    else { alert("업로드 실패: " + data.error); }
+                });
+        }
+
+        // 서버에서 파일 리스트가 갱신되었다고 알려주면 화면 다시 그리기
+        socket.on('sync_files', function(data) { renderFiles(data.files); });
+
+        function renderFiles(files) {
+            fileList.innerHTML = '';
+            if (files.length === 0) { fileList.innerHTML = '<div style="color: #888; margin-top: 15px;">업로드된 파일이 없습니다.</div>'; return; }
+            files.forEach(function(filename) {
+                const item = document.createElement('div');
+                item.className = 'file-item';
+                // 다운로드 링크와 삭제 버튼 생성
+                item.innerHTML = `
+                    <a href="/download/${encodeURIComponent(filename)}" download="${filename}">💾 ${filename}</a>
+                    <button class="delete-btn" onclick="deleteFile('${filename}')">삭제</button>
+                `;
+                fileList.appendChild(item);
+            });
+        }
+
+        function deleteFile(filename) {
+            if(confirm(`'${filename}' 파일을 삭제하시겠습니까?`)) {
+                fetch('/delete_file/' + encodeURIComponent(filename), { method: 'POST' });
+            }
         }
     </script>
 </body>
 </html>
 """
 
-# 이제 이미지는 여러 장을 담을 수 있게 '리스트(배열)'로 관리함
+# 메모리 데이터 (텍스트, 복붙 이미지)
 shared_text = "여기에 텍스트를 입력하면 실시간으로 공유됩니다!"
-shared_images = [] 
+shared_images = []
+
+def get_uploaded_files():
+    """uploads 폴더에 있는 파일 목록을 가져옴"""
+    return os.listdir(UPLOAD_FOLDER)
 
 @app.route('/')
 def home():
-    # 이제 HTML 안에 변수를 직접 안 넣고, 자바스크립트가 접속 시 데이터를 요청하도록 변경
     return render_template_string(html)
 
+# --- 파일 다운로드 라우트 ---
+@app.route('/download/<filename>')
+def download_file(filename):
+    return send_from_directory(UPLOAD_FOLDER, filename, as_attachment=True)
+
+# --- 파일 업로드 라우트 (HTTP POST) ---
+@app.route('/upload', methods=['POST'])
+def upload_file():
+    if 'file' not in request.files:
+        return jsonify({'success': False, 'error': '파일이 없습니다.'})
+    
+    file = request.files['file']
+    if file.filename == '':
+        return jsonify({'success': False, 'error': '선택된 파일이 없습니다.'})
+    
+    if file:
+        # 디렉토리 이동 공격 방지 및 한글 파일명 보존
+        filename = os.path.basename(file.filename.replace('\\', '/'))
+        file.save(os.path.join(UPLOAD_FOLDER, filename))
+        
+        # 파일이 저장되면 모든 기기에 파일 리스트 갱신하라고 방송
+        socketio.emit('sync_files', {'files': get_uploaded_files()})
+        return jsonify({'success': True})
+
+# --- 파일 삭제 라우트 ---
+@app.route('/delete_file/<filename>', methods=['POST'])
+def delete_file(filename):
+    filepath = os.path.join(UPLOAD_FOLDER, filename)
+    if os.path.exists(filepath):
+        os.remove(filepath)
+        socketio.emit('sync_files', {'files': get_uploaded_files()})
+    return jsonify({'success': True})
+
+# --- 웹소켓 통신 라우트 (텍스트, 복붙 이미지, 초기 동기화) ---
 @socketio.on('request_sync')
 def handle_sync():
-    # 새로고침 하거나 처음 접속한 사람에게 현재 상태를 싹 다 보내줌
-    emit('sync_data', {'text': shared_text, 'images': shared_images})
+    emit('sync_data', {
+        'text': shared_text, 
+        'images': shared_images,
+        'files': get_uploaded_files() # 초기 접속 시 파일 목록도 보내줌
+    })
 
 @socketio.on('text_change')
 def handle_text_change(data):
@@ -148,23 +224,17 @@ def handle_text_change(data):
 @socketio.on('add_image')
 def handle_add_image(data):
     global shared_images
-    # 무한정 쌓이면 컴퓨터 메모리가 터질 수 있으니, 최대 20장까지만 유지 (오래된 것 자동 삭제)
     if len(shared_images) >= 20:
         shared_images.pop(0)
-        
     shared_images.append(data['image'])
-    # 이미지가 추가되면 접속해 있는 모두에게 최신 이미지 목록을 뿌림
     emit('sync_images', {'images': shared_images}, broadcast=True)
 
 @socketio.on('delete_image')
 def handle_delete_image(data):
     global shared_images
     index = data['index']
-    
-    # 전달받은 번호(index)의 이미지를 리스트에서 삭제
     if 0 <= index < len(shared_images):
         shared_images.pop(index)
-        # 삭제되었으니 최신 목록을 다시 모두에게 뿌림
         emit('sync_images', {'images': shared_images}, broadcast=True)
 
 if __name__ == '__main__':
